@@ -20,9 +20,19 @@ java {
 
 repositories {
     mavenCentral()
+    // Only resilience-traffic-control comes from JitPack, which builds it from GitHub at the pinned commit.
+    maven("https://jitpack.io") {
+        content {
+            includeGroup("com.github.JavidanAlizada")
+        }
+    }
 }
 
 dependencies {
+    // Retry, circuit breaker, rate limiter and backoff (Project 02). api, not implementation: its types are part of
+    // this library's API (RpcClient.Builder.breakers, the resilience interceptors).
+    api("com.github.JavidanAlizada:resilience-traffic-control:c456a76d98")
+
     testImplementation(platform("org.junit:junit-bom:5.11.4"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

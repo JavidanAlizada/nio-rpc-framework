@@ -11,15 +11,22 @@ import dev.rpc.transport.ConnectionClosedException;
 import dev.rpc.transport.ConnectionHandler;
 import dev.rpc.transport.NioTransport;
 import dev.rpc.transport.ReconnectingConnection;
+import dev.trafficcontrol.circuitbreaker.CallNotPermittedException;
+import dev.trafficcontrol.circuitbreaker.CircuitBreaker;
 import java.lang.reflect.Proxy;
 import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
@@ -27,13 +34,19 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
- * Calls one server endpoint through stubs of its service interfaces. Every stub shares one connection, which
- * reconnects by itself; calls made while it is down fail at once with ConnectionClosedException.
+ * Calls a service through stubs of its interfaces, on one or more endpoints that all serve it. Each endpoint has one
+ * multiplexed connection that reconnects by itself. Every attempt of a call (a retrying interceptor makes several)
+ * picks an endpoint among the connected ones with the LoadBalancer; with breakers, an endpoint whose breaker is open
+ * is skipped until it lets trial calls through again. With no endpoint to send to, a call fails at once with
+ * CallNotSentException (none connected) or CallNotPermittedException (every connected one's breaker refused it).
  *
  * <pre>
- * RpcClient client = RpcClient.connect(transport, new InetSocketAddress("host", 9000));
+ * RpcClient client = RpcClient.builder(transport, List.of(a, b, c))
+ *         .breakers(() -> CircuitBreakers.countBased(20, 50, Duration.ofSeconds(10)))
+ *         .connect();
  * Greeter greeter = client.stub(Greeter.class);
  * </pre>
  */
@@ -46,7 +59,8 @@ public final class RpcClient implements AutoCloseable {
     private final Duration defaultTimeout;
     private final List<ClientInterceptor> interceptors;
     private final ScheduledExecutorService timers = Timers.create("rpc-client-deadlines");
-    private final ReconnectingConnection connection;
+    private final List<Endpoint> endpoints;
+    private final LoadBalancer balancer;
     // One table per physical connection: a call must wait in the table of the connection it was written to.
     private final ConcurrentHashMap<Connection, CallTable> tables = new ConcurrentHashMap<>();
     private final Executor completer;
@@ -59,7 +73,23 @@ public final class RpcClient implements AutoCloseable {
         this.interceptors = List.copyOf(builder.interceptors);
         ThreadFactory threads = Thread.ofVirtual().name("rpc-complete-", 0).factory();
         this.completer = task -> threads.newThread(task).start();
-        this.connection = builder.transport.reconnecting(builder.address, new Handler());
+        this.balancer = builder.balancer;
+        // Copy-on-write, so a dynamic source could add or remove endpoints later without locking the send path.
+        var list = new CopyOnWriteArrayList<Endpoint>();
+        var handler = new Handler();
+        var breakers = new IdentityHashMap<CircuitBreaker, Boolean>();
+        for (SocketAddress address : builder.addresses) {
+            CircuitBreaker breaker = null;
+            if (builder.breakers != null) {
+                breaker = Objects.requireNonNull(builder.breakers.get(), "breakers supplied null");
+                if (breakers.put(breaker, true) != null) {
+                    list.forEach(e -> e.connection().close());
+                    throw new IllegalArgumentException("breakers must supply a new breaker for each endpoint");
+                }
+            }
+            list.add(new Endpoint(builder.transport.reconnecting(address, handler), breaker, tables::get));
+        }
+        this.endpoints = list;
     }
 
     public static RpcClient connect(NioTransport transport, SocketAddress address) {
@@ -67,7 +97,12 @@ public final class RpcClient implements AutoCloseable {
     }
 
     public static Builder builder(NioTransport transport, SocketAddress address) {
-        return new Builder(transport, address);
+        return new Builder(transport, List.of(Objects.requireNonNull(address, "address")));
+    }
+
+    /** A client of a service served by every one of addresses. */
+    public static Builder builder(NioTransport transport, List<? extends SocketAddress> addresses) {
+        return new Builder(transport, addresses);
     }
 
     /** A stub for type with the client's default timeout. Fails here, not on its first call, if type can't be used. */
@@ -86,22 +121,33 @@ public final class RpcClient implements AutoCloseable {
         return type.cast(proxy);
     }
 
+    /** CONNECTED if any endpoint is, otherwise the first endpoint's state. */
     public ReconnectingConnection.State state() {
-        return connection.state();
+        for (Endpoint e : endpoints) {
+            if (e.connection().state() == ReconnectingConnection.State.CONNECTED) {
+                return ReconnectingConnection.State.CONNECTED;
+            }
+        }
+        return endpoints.get(0).connection().state();
     }
 
-    /** Fails every pending call with ConnectionClosedException and closes the connection. Stubs fail afterwards. */
+    /** The endpoints, in the order they were given. */
+    public List<Endpoint> endpoints() {
+        return Collections.unmodifiableList(endpoints);
+    }
+
+    /** Fails every pending call with ConnectionClosedException and closes the connections. Stubs fail afterwards. */
     @Override
     public void close() {
         closed = true;
-        connection.close();
+        endpoints.forEach(e -> e.connection().close());
         tables.values().forEach(CallTable::close);
         timers.shutdownNow();
     }
 
     @Override
     public String toString() {
-        return "RpcClient[" + connection.remoteAddress() + "]";
+        return "RpcClient" + endpoints.stream().map(Endpoint::address).toList();
     }
 
     /** Runs one call through the interceptors. Never throws; every failure comes back through the future. */
@@ -142,11 +188,6 @@ public final class RpcClient implements AutoCloseable {
         if (closed) {
             return CompletableFuture.failedFuture(new ConnectionClosedException("client closed"));
         }
-        Connection physical = connection.current();
-        if (physical == null) {
-            return CompletableFuture.failedFuture(new ConnectionClosedException(
-                    "not connected to " + connection.remoteAddress() + " (" + connection.state() + ")"));
-        }
         byte[] payload;
         try {
             payload = serializer.serialize(method.parameterTypes(), args == null ? new Object[0] : args);
@@ -160,9 +201,55 @@ public final class RpcClient implements AutoCloseable {
                 return CompletableFuture.failedFuture(deadlineExceeded(method));
             }
         }
+        // The endpoint: connected ones only, then the balancer, then its breaker, which may refuse.
+        List<Endpoint> candidates = new ArrayList<>(endpoints.size());
+        for (Endpoint e : endpoints) {
+            if (e.connection().current() != null) {
+                candidates.add(e);
+            }
+        }
+        if (candidates.isEmpty()) {
+            return CompletableFuture.failedFuture(new CallNotSentException("no endpoint connected: " + endpoints));
+        }
+        CallNotPermittedException refused = null;
+        while (!candidates.isEmpty()) {
+            Endpoint chosen = balancer.pick(Collections.unmodifiableList(candidates));
+            if (!candidates.remove(chosen)) {
+                return CompletableFuture.failedFuture(new IllegalStateException(
+                        balancer + " picked " + chosen + ", which wasn't a candidate"));
+            }
+            CircuitBreaker.Permit permit = null;
+            if (chosen.breaker() != null) {
+                try {
+                    permit = chosen.breaker().acquirePermission();
+                } catch (CallNotPermittedException e) {
+                    refused = e;
+                    continue;
+                }
+            }
+            Connection physical = chosen.connection().current();
+            if (physical == null) {
+                if (permit != null) {
+                    permit.release();
+                }
+                continue; // it dropped since the candidates were listed
+            }
+            return sendTo(chosen, physical, permit, method, payload, deadline, timeoutNanos, headers);
+        }
+        return CompletableFuture.failedFuture(refused != null ? refused
+                : new CallNotSentException("no endpoint connected: " + endpoints));
+    }
+
+    private CompletableFuture<Object> sendTo(Endpoint endpoint, Connection physical, CircuitBreaker.Permit permit,
+            MethodDescriptor method, byte[] payload, Deadline deadline, long timeoutNanos,
+            Map<String, String> headers) {
         CallTable table = tables.computeIfAbsent(physical, c -> new CallTable(c, maxInFlight, completer));
+        long started = System.nanoTime();
         CompletableFuture<Response> response = table.call(method.id(), timeoutNanos, headers, payload);
-        if (response.isCompletedExceptionally() && connection.current() != physical) {
+        if (permit != null) {
+            response.whenComplete((r, e) -> record(permit, System.nanoTime() - started, r, e));
+        }
+        if (response.isCompletedExceptionally() && endpoint.connection().current() != physical) {
             // physical closed between current() and computeIfAbsent, so this table may have missed its sweep.
             tables.remove(physical, table);
             table.close();
@@ -189,6 +276,33 @@ public final class RpcClient implements AutoCloseable {
             response.whenComplete((r, e) -> timer.cancel(false));
         } catch (RejectedExecutionException e) {
             response.completeExceptionally(new ConnectionClosedException("client closed"));
+        }
+    }
+
+    /**
+     * What an attempt tells the endpoint's breaker. Any answer means the endpoint works, even an application error or
+     * a bad request. Losing the connection, missing the deadline, and the server being overloaded or failing
+     * internally count against it. A call that was cancelled, never sent, or refused by this client's own limits
+     * says nothing about the endpoint.
+     */
+    private static void record(CircuitBreaker.Permit permit, long nanos, Response response, Throwable error) {
+        if (response != null) {
+            Status status = response.status();
+            if (status.equals(Status.DEADLINE_EXCEEDED) || status.equals(Status.OVERLOADED)
+                    || status.equals(Status.INTERNAL)) {
+                permit.onFailure(nanos, new RpcException(status, response.message()));
+            } else {
+                permit.onSuccess(nanos);
+            }
+            return;
+        }
+        Throwable cause = error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+        boolean endpointFailed = cause instanceof RpcException e && e.status().equals(Status.DEADLINE_EXCEEDED)
+                || cause instanceof ConnectionClosedException && !(cause instanceof CallNotSentException);
+        if (endpointFailed) {
+            permit.onFailure(nanos, cause);
+        } else {
+            permit.release();
         }
     }
 
@@ -233,15 +347,39 @@ public final class RpcClient implements AutoCloseable {
     public static final class Builder {
 
         private final NioTransport transport;
-        private final SocketAddress address;
+        private final List<SocketAddress> addresses;
+        private LoadBalancer balancer = LoadBalancer.powerOfTwoChoices();
+        private Supplier<CircuitBreaker> breakers;
         private Serializer serializer = new RecordSerializer();
         private int maxInFlight = DEFAULT_MAX_IN_FLIGHT;
         private Duration defaultTimeout;
         private final List<ClientInterceptor> interceptors = new ArrayList<>();
 
-        private Builder(NioTransport transport, SocketAddress address) {
+        private Builder(NioTransport transport, List<? extends SocketAddress> addresses) {
             this.transport = Objects.requireNonNull(transport, "transport");
-            this.address = Objects.requireNonNull(address, "address");
+            this.addresses = List.copyOf(addresses);
+            if (this.addresses.isEmpty()) {
+                throw new IllegalArgumentException("no addresses");
+            }
+            if (new HashSet<>(this.addresses).size() != this.addresses.size()) {
+                throw new IllegalArgumentException("duplicate addresses: " + this.addresses);
+            }
+        }
+
+        /** How each attempt picks among connected endpoints. Power of two choices by default. */
+        public Builder balancer(LoadBalancer balancer) {
+            this.balancer = Objects.requireNonNull(balancer, "balancer");
+            return this;
+        }
+
+        /**
+         * Gives every endpoint its own circuit breaker, from breakers (called once per endpoint, and it must return a
+         * new breaker each time). An endpoint whose breaker is open gets no calls until it lets trial calls through.
+         * None by default.
+         */
+        public Builder breakers(Supplier<CircuitBreaker> breakers) {
+            this.breakers = Objects.requireNonNull(breakers, "breakers");
+            return this;
         }
 
         public Builder serializer(Serializer serializer) {

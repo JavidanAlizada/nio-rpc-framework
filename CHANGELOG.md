@@ -6,6 +6,49 @@ per milestone, not per commit.
 
 ## [Unreleased]
 
+### Milestone 5 — Resilience and load balancing
+
+- **Several endpoints per client.** `RpcClient.builder(transport,
+  List<SocketAddress>)`: one reconnecting, multiplexed connection per
+  endpoint. Every attempt of a call picks an endpoint among the connected
+  ones, so a retry usually lands somewhere else. `client.endpoints()`
+  shows each endpoint's address, outstanding calls and breaker state.
+- **`LoadBalancer`**: `roundRobin()` and `powerOfTwoChoices()` (the
+  default: two random endpoints, the one with fewer calls outstanding).
+- **A circuit breaker per endpoint** (`Builder.breakers(Supplier)`, on
+  Project 02's breaker). Losing the connection, a missed deadline,
+  OVERLOADED and INTERNAL count as failures. Any other answer counts as
+  success, and cancelled or never-sent calls count as neither. An endpoint
+  whose breaker is open gets no calls. If every connected endpoint
+  refuses, the call fails with `CallNotPermittedException`.
+- **`RetryInterceptor`** (`dev.rpc.resilience`, on Project 02's async
+  retry executor):
+  - always retries calls that never ran: never sent, refused by a
+    breaker, or OVERLOADED;
+  - retries a lost connection or INTERNAL only for `@Idempotent` methods;
+  - never retries application errors, bad requests, cancellations or the
+    deadline.
+  The call's deadline also covers backoff waits, and cancelling stops the
+  retries.
+- **`RateLimitInterceptor`**: one of Project 02's rate limiters. Over the
+  limit, the call fails at once with OVERLOADED and isn't sent.
+- **`CallNotSentException`** (a `ConnectionClosedException`): the call
+  provably never reached a server. `ConnectionClosedException` is no
+  longer final.
+- **Reconnect backoff** now uses Project 02's `FullJitterBackoff`; the
+  local `transport.Backoff` and its test are gone.
+- **Dependency**: `com.github.JavidanAlizada:resilience-traffic-control`
+  from JitPack, pinned to commit `c456a76d98`, as `api`, with JitPack
+  limited to that group. That commit also fixes a Project 02 bug: an
+  async retry kept scheduling attempts after its call was cancelled.
+- Known gap: a deadline that passes during a backoff wait reports
+  DEADLINE_EXCEEDED without the earlier attempts' failures attached.
+- Not in this release (deferred by decision, doc 05 §12): tests for the
+  above and the README section. A throwaway smoke check covered both
+  balancers, routing around a stopped server, breaker ejection of a slow
+  server, the deadline during backoff, cancellation during backoff and
+  the rate limit.
+
 ### Milestone 4 — Deadlines, cancellation, interceptors
 
 - Version is `0.4.0-SNAPSHOT`.

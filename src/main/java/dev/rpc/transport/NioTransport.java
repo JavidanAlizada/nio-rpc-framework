@@ -1,6 +1,7 @@
 package dev.rpc.transport;
 
 import dev.rpc.protocol.FrameEncoder;
+import dev.trafficcontrol.retry.FullJitterBackoff;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -100,7 +101,7 @@ public final class NioTransport implements Transport {
         Objects.requireNonNull(handler, "handler");
         checkOpen();
         var connection = new ReconnectingConnection(this, address, handler,
-                new Backoff(config.reconnectBaseDelay(), config.reconnectMaxDelay()));
+                new FullJitterBackoff(config.reconnectBaseDelay(), config.reconnectMaxDelay()));
         reconnecting.add(connection);
         connection.start();
         return connection;

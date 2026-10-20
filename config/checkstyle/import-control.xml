@@ -9,6 +9,7 @@
   two only meet in the RPC core (Milestone 3). The transport moves frames and
   never sees payloads, so it may use protocol but not serialization. The
   core sits on top of all three, and none of them may reach back up into it.
+  The resilience interceptors sit on top of the core, which never uses them.
   Everything not disallowed here is allowed.
 -->
 <import-control pkg="dev.rpc" strategyOnMismatch="allowed">
@@ -23,5 +24,9 @@
     <subpackage name="transport">
         <disallow pkg="dev.rpc.core"/>
         <disallow pkg="dev.rpc.serialization"/>
+        <disallow pkg="dev.rpc.resilience"/>
+    </subpackage>
+    <subpackage name="core">
+        <disallow pkg="dev.rpc.resilience"/>
     </subpackage>
 </import-control>

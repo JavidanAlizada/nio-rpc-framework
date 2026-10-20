@@ -62,7 +62,7 @@ final class CallTable {
         int id;
         synchronized (lock) {
             if (closed) {
-                return CompletableFuture.failedFuture(new ConnectionClosedException("connection closed"));
+                return CompletableFuture.failedFuture(new CallNotSentException("connection closed"));
             }
             // Checked under the lock: registrations are serialized and removals only shrink the map, so the limit
             // is exact.
@@ -86,7 +86,9 @@ final class CallTable {
             connection.write(new Request(id, methodId, timeoutNanos, headers, payload));
         } catch (RuntimeException e) {
             if (pending.remove(id, future)) {
-                future.completeExceptionally(e);
+                // A write that throws queued nothing, so the server can't have seen the request.
+                future.completeExceptionally(e instanceof ConnectionClosedException
+                        ? new CallNotSentException(e.getMessage(), e) : e);
             }
         }
         return future;

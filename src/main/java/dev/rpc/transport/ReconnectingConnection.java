@@ -1,11 +1,11 @@
 package dev.rpc.transport;
 
 import dev.rpc.protocol.Frame;
+import dev.trafficcontrol.retry.BackoffStrategy;
 import java.lang.System.Logger.Level;
 import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * Keeps one connection open to an endpoint. When it closes, a new one is attempted after an exponential backoff
@@ -24,7 +24,7 @@ public final class ReconnectingConnection implements Connection, AutoCloseable {
     private final NioTransport transport;
     private final SocketAddress address;
     private final ConnectionHandler handler;
-    private final Backoff backoff;
+    private final BackoffStrategy backoff;
 
     // Guarded by this. Callbacks arrive from the event loops, connect-future threads and close() callers; a lock
     // keeps the transitions simple, and nothing slow runs while it is held.
@@ -37,7 +37,8 @@ public final class ReconnectingConnection implements Connection, AutoCloseable {
     private volatile Connection current;
     private volatile State observed = State.CONNECTING;
 
-    ReconnectingConnection(NioTransport transport, SocketAddress address, ConnectionHandler handler, Backoff backoff) {
+    ReconnectingConnection(NioTransport transport, SocketAddress address, ConnectionHandler handler,
+            BackoffStrategy backoff) {
         this.transport = transport;
         this.address = address;
         this.handler = handler;
@@ -158,7 +159,7 @@ public final class ReconnectingConnection implements Connection, AutoCloseable {
             attempt = null;
             current = null;
             moveTo(State.BACKING_OFF);
-            Duration delay = backoff.delay(failures++, ThreadLocalRandom.current());
+            Duration delay = backoff.nextDelay(++failures, null); // attempts count from 1
             try {
                 retryTimer = transport.schedule(this::connect, delay);
                 return;

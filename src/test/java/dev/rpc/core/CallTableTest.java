@@ -174,7 +174,10 @@ class CallTableTest {
         conn.failWrites = new ConnectionClosedException("closing");
         var table = new CallTable(conn, 8, DIRECT);
 
-        assertSame(conn.failWrites, failure(table.call(1, ARGS)));
+        // A write that throws queued nothing: the call is marked never sent, with the write's exception as cause.
+        Throwable failure = failure(table.call(1, ARGS));
+        assertInstanceOf(CallNotSentException.class, failure);
+        assertSame(conn.failWrites, failure.getCause());
         assertEquals(0, table.inFlight());
     }
 
