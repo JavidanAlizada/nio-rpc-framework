@@ -6,7 +6,7 @@
 <!--
   Layering rule from the design: frames carry bytes and know nothing about how
   payloads are serialized, and the serializer knows nothing about frames. The
-  two only meet in the RPC core (Milestone 3). The transport moves frames and
+  two only meet in the RPC core. The transport moves frames and
   never sees payloads, so it may use protocol but not serialization. The
   core sits on top of all three, and none of them may reach back up into it.
   The resilience interceptors sit on top of the core, which never uses them.

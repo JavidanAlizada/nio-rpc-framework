@@ -10,37 +10,57 @@ hard (framing, multiplexing, correlation, the event loop, deadlines and
 cancellation across a network, backpressure) without hiding them behind
 Netty, and to write the reasoning down.
 
-**Status:** Milestones 1 and 2 of 6 are done. Milestone 1, the wire
-protocol and payload codec, was released as 0.1.0. Milestone 2, the NIO
-transport, is released as 0.2.0. Frames now travel over real TCP
-connections, but there are no remote calls yet: the RPC layer (proxies,
-request ids, dispatch) comes in Milestone 3. See
-[CHANGELOG.md](CHANGELOG.md) for what has landed.
+**Status:** complete for its planned scope: the wire protocol, the NIO
+transport, the RPC core, deadlines and cancellation, interceptors, load
+balancing, and retries, circuit breakers and rate limiting built on
+[resilience-traffic-control](https://github.com/JavidanAlizada/resilience-traffic-control).
+TLS, service discovery, retry budgets, hedged requests and benchmarks are
+not built. See [Limitations](#limitations) and
+[CHANGELOG.md](CHANGELOG.md).
 
 **Performance:** this framework has not been measured. No benchmarking is
 done in this project, as a deliberate scope decision, so this README makes
 no performance claims. Where the design talks about copies or allocations,
 that's reasoning about the code, not a measured result.
 
+```java
+interface Greeter {
+    String greet(String name);
+}
+
+try (var transport = new NioTransport();
+        RpcServer server = RpcServer.builder(transport)
+                .register(Greeter.class, name -> "Hello, " + name)
+                .bind(new InetSocketAddress("127.0.0.1", 9000));
+        RpcClient client = RpcClient.connect(transport, server.localAddress())) {
+    Greeter greeter = client.stub(Greeter.class, Duration.ofSeconds(1));
+    greeter.greet("Ada");   // once client.state() is CONNECTED
+}
+```
+
+`./gradlew demo` runs a bigger example: three servers, one of them slow,
+with a breaker opening, a retry and a cancelled call.
+
 ## Layers
 
 ```
- service interface proxy ─┐                   ┌─ service implementation
- serialization            │  (Milestone 3+)   │  serialization
+ interceptors, retries    ┐                   ┌  interceptors
+ stub, load balancer      │                   │  dispatcher, virtual threads
+ serialization            │                   │  serialization
  protocol: frames         │ ◀── TCP / NIO ──▶ │  protocol: frames
- transport: event loops   ┘                   └─ transport: event loops
+ transport: event loops   ┘                   └  transport: event loops
 ```
 
-Three rules shape the code so far:
+Four rules shape the code, and a Checkstyle `ImportControl` rule enforces them:
 
 * **The protocol knows nothing about Java objects.** Frames carry a method
   id, headers and opaque payload bytes. Framing can therefore be tested
   without a network or a serializer.
 * **Serialization knows nothing about frames.** The two packages meet only
-  in the RPC core. A Checkstyle `ImportControl` rule fails the build if
-  either one imports the other.
-* **The transport knows frames, never payloads.** The same rule stops
-  `transport` from importing `serialization`.
+  in the RPC core.
+* **The transport knows frames, never payloads.**
+* **The core never depends on the resilience interceptors.** They plug into
+  it like anyone's interceptors.
 
 ## Protocol
 
@@ -158,8 +178,8 @@ miss. `SchemaFingerprint.of(type)` hashes:
 * collection type arguments;
 * whether a value is boxed or primitive.
 
-Milestone 3 folds the fingerprint into method ids, so a mismatched peer
-gets `UNKNOWN_METHOD`. Type names are deliberately left out of the hash,
+The fingerprint is part of every method id, so a mismatched peer gets
+`UNKNOWN_METHOD`. Type names are deliberately left out of the hash,
 so renaming or moving a record stays compatible.
 
 The nesting cap has a cost too: a legitimately deep structure, such as a
@@ -169,7 +189,7 @@ raises the cap.
 ## Transport
 
 `dev.rpc.transport` moves frames between processes over TCP. It knows
-frames, never payloads. The RPC layer (Milestone 3) sees only this:
+frames, never payloads. The RPC core sees only this:
 
 ```java
 try (var transport = new NioTransport()) {
@@ -179,7 +199,7 @@ try (var transport = new NioTransport()) {
 }
 ```
 
-`ConnectionHandler` gets `onFrame`, `onWritabilityChanged` and
+`ConnectionHandler` gets `onOpened` (accepted connections), `onFrame`, `onWritabilityChanged` and
 `onClosed`. `onClosed` runs exactly once per connection that opened, with
 a `null` cause when the close was local. All three run on the
 connection's event-loop thread, so a handler must not block.
@@ -311,9 +331,7 @@ keepalives but never answers a PING. The cost of the app-level check is a
   connect. An endpoint that accepts and then drops connections at once is
   retried within 100 ms each time.
 
-The backoff is about 20 lines written locally. Project 02's backoff
-replaces it in Milestone 5, when that project becomes a dependency
-anyway.
+The backoff is `resilience-traffic-control`'s `FullJitterBackoff`.
 
 ### Closing
 
@@ -363,6 +381,107 @@ That's the classic case where Nagle's algorithm, combined with delayed
 ACKs, holds a small write back by one ACK delay. This is reasoning about
 well-known TCP behavior, not a measurement.
 
+## RPC core
+
+`dev.rpc.core` turns calls on a Java interface into frames. A method that
+returns `CompletableFuture` is async, and any other method blocks.
+
+* **Method ids** are the first 4 bytes of a SHA-256 over the interface
+  name, the method name and the schema fingerprints of its types. There's
+  nothing to number by hand, and a record that changed shape gives
+  `UNKNOWN_METHOD` instead of misread data. The alternative, ids from an
+  IDL and code generator as in gRPC, also works across languages, which
+  this project doesn't need.
+* **Multiplexing.** Calls share one connection per endpoint and are matched
+  to answers by request id, in any order. Each call completes exactly once:
+  whoever removes its id from the pending table (the response, the
+  connection closing, or a cancel) owns the outcome.
+* **Threads.** The server runs each call on its own virtual thread, so a
+  service method may block. Client futures complete on virtual threads too,
+  never on an event loop, so a slow callback can't stall other connections.
+* **Limits.** 1,024 calls in flight per connection on the client, and 1,024
+  running per connection on the server. More fail at once with OVERLOADED.
+  Nothing queues, because a queue only hides overload until the deadlines
+  pass.
+
+| The call ended with | The caller gets |
+|---|---|
+| the method threw an `Exception` | `RemoteException`, with the remote class name and message |
+| the method threw an `Error` | `RpcException` INTERNAL |
+| unknown method, bad arguments, overload, deadline | `RpcException` with that status |
+| no endpoint connected, or it closed before the request was queued | `CallNotSentException` |
+| the connection lost after the request was queued | `ConnectionClosedException` |
+
+Remote exceptions are never rebuilt by class name, because creating classes
+that a peer names is how deserialization attacks work.
+
+**Delivery:** without retries a call runs at most once, and an error doesn't
+prove it didn't run. With retries it's at least once. Exactly-once isn't
+offered, and the server doesn't remove duplicates.
+
+### Deadlines and cancellation
+
+* A deadline comes from `client.stub(Type, timeout)` or the builder's
+  `defaultTimeout`. Without one, a call waits until it's answered or
+  cancelled.
+* The request carries the time left, and **both sides enforce it**. The
+  client doesn't wait for the server to notice, and the server stops even
+  if the client is gone.
+* **Calls made inside a service method inherit its deadline** through
+  `RpcContext`, so a chain of calls shares the first caller's deadline. It's
+  a thread-local, so work handed to another thread has to pass the deadline
+  on itself.
+* **Cancelling** (`future.cancel`, an interrupted caller, a passed deadline)
+  sends a CANCEL frame. The server interrupts the call's thread and cancels
+  the future an async method returned. A method that ignores both keeps
+  running, and keeps its slot in the server's limit until it ends.
+
+### Interceptors
+
+`ClientInterceptor` and `ServerInterceptor` wrap every call, with the first
+one added outermost. They can change arguments, read and add headers, answer
+without calling `next`, or (on the client) call `next` more than once. Logging,
+tracing, metrics and authentication plug in here.
+
+## Load balancing and resilience
+
+```java
+RpcClient client = RpcClient.builder(transport, List.of(a, b, c))
+        .breakers(() -> CircuitBreakers.countBased(20, 50, Duration.ofSeconds(10)))
+        .intercept(new RetryInterceptor(RetryConfig.builder().maxAttempts(3).build()))
+        .intercept(new RateLimitInterceptor(RateLimiters.tokenBucket(500, 50)))
+        .defaultTimeout(Duration.ofSeconds(2))
+        .connect();
+```
+
+**Balancing** happens on every attempt, among the connected endpoints, so a
+retry usually lands somewhere else. The default is power of two choices: pick
+two endpoints at random and use the one with fewer calls outstanding. Always
+picking the least loaded one would send every client to the same endpoint at
+once. `LoadBalancer.roundRobin()` is the alternative.
+
+**Each endpoint has its own circuit breaker.** A single breaker per client
+would cut off three endpoints because one is failing, which is exactly what
+the balancer should route around.
+
+| An attempt that ended with | Counts as |
+|---|---|
+| any answer, even an application error | success: the endpoint works |
+| connection lost, DEADLINE_EXCEEDED, OVERLOADED, INTERNAL | failure |
+| cancelled, or never sent | nothing |
+
+**Retries** depend on whether the call may already have run:
+
+| Failure | Retried |
+|---|---|
+| never sent, refused by a breaker, OVERLOADED | always: it didn't run |
+| connection lost, INTERNAL | only for methods marked `@Idempotent` |
+| application error, bad request, unknown method, cancelled, deadline | never |
+
+All attempts share the call's deadline, which also cuts backoff waits short.
+A call that fails in the end carries its earlier failures as suppressed
+exceptions.
+
 ## Concurrency
 
 * `FrameDecoder` is **not** thread-safe. Each connection gets its own, and
@@ -386,6 +505,15 @@ well-known TCP behavior, not a measurement.
   | Loop → caller: `isWritable()` | a volatile flag, written only by the loop |
   | Any thread → loop: `close()` | a volatile `closing` flag, then a close task |
   | Loop / connect future / caller → `ReconnectingConnection` | one lock, and a per-attempt object that discards stale callbacks |
+
+  **RPC core hand-offs:**
+
+  | Hand-off | Mechanism |
+  |---|---|
+  | Caller → response: the pending call | registered in a `ConcurrentHashMap` before the request is written |
+  | New call vs. connection closing | one lock, so a call is either failed by the sweep or refused |
+  | Result vs. cancel vs. deadline on the server | one compare-and-set decides who replies |
+  | Cancel vs. the call's thread starting | each writes its own volatile field, then reads the other's |
 
   Wakeups are never lost: the Selector contract says a `wakeup()` that
   lands before `select()` makes the next select return at once. A task
@@ -412,9 +540,17 @@ Each pattern below has a real caller in the code.
 * **Builder:** `TransportConfig`, with cross-field validation.
 * **Facade:** `NioTransport` keeps selectors, keys, loops, acceptors and
   timers behind `bind` and `connect`.
-* **Half-Sync/Half-Async,** started here and finished in Milestone 3. The
-  loops are the async half, and `ConnectionHandler` is the boundary that
-  Milestone 3's virtual threads sit behind.
+* **Half-Sync/Half-Async:** the loops are the async half, the virtual
+  threads that run calls are the sync half, and `ConnectionHandler` is the
+  boundary.
+* **Proxy:** the client stubs.
+* **Chain of Responsibility:** the interceptors on both sides.
+* **Strategy:** `LoadBalancer`, with round robin and power of two choices.
+* **Adapter:** `RetryInterceptor` and `RateLimitInterceptor` fit
+  `resilience-traffic-control`'s executor and limiters to the interceptor
+  interface.
+* **Circuit Breaker** and **Retry,** per endpoint and per call.
+* **Deadline Propagation:** `RpcContext`.
 
 Considered and rejected:
 * **State objects for the decoder and the connection lifecycles.** A few
@@ -422,8 +558,7 @@ Considered and rejected:
 * **Observer for `ConnectionHandler`.** There's one handler per
   connection, chosen when it opens. That's a callback, not a subscription
   list.
-* **Strategy for the transport or the backoff.** Each has one
-  implementation. The `Transport` interface exists so that a Netty
+* **Strategy for the transport.** It has one implementation. The `Transport` interface exists so that a Netty
   transport could be swapped in for comparison later.
 * **Visitor over frames.** `Frame` is a sealed interface, so a
   pattern-matching `switch` is checked by the compiler and needs no
@@ -431,31 +566,30 @@ Considered and rejected:
 
 ## Security
 
-* **Phase 1 is plaintext with no authentication. Use it only on trusted
-  networks.** TLS is Phase 2, because on raw NIO it means driving
-  `SSLEngine` by hand. Interceptors (Milestone 4) are where authentication
-  would plug in.
+* **Plaintext with no authentication. Use it only on trusted networks.**
+  TLS on raw NIO means driving `SSLEngine` by hand, and it isn't built.
+  Interceptors and headers are where authentication would plug in.
 * The decoders are the attack surface, and both treat input as hostile:
   * frame cap and count checks run before allocating;
   * nesting depth is capped;
   * text and markers are parsed strictly;
   * there's no Java deserialization anywhere.
-* The transport bounds what one peer can cost: `maxConnections`, a
-  per-connection write-queue limit, and idle closes for peers that go
-  silent. The worst-case memory bound is written out under Transport.
-  Nothing yet limits how fast a client can open connections or send
-  requests. That's rate limiting, which arrives with Project 02 in
-  Milestone 5.
-* CI runs GitHub's dependency review on every pull request. The only
-  runtime dependency planned is `resilience-traffic-control`, a pinned
-  tag, from Milestone 5.
+* What one peer can cost is bounded by `maxConnections`, the write-queue
+  limit, idle closes, and the limit on running calls per connection.
+  `RateLimitInterceptor` limits what a client sends, but nothing on the
+  server limits how fast a hostile client can open connections.
+* **The one runtime dependency,** `resilience-traffic-control`, is pinned to
+  a commit, and JitPack may serve only that group. Dependency review runs on
+  pull requests only, so for direct pushes to `main` the pin is the real
+  control.
 
 ## Build & test
 
 Requires JDK 21.
 
 ```bash
-./gradlew check     # compile, tests, Checkstyle, SpotBugs, JaCoCo report
+./gradlew check     # compile, tests, Checkstyle, SpotBugs, coverage minimums
+./gradlew demo      # three local servers, one of them slow
 ```
 
 The tests cover:
@@ -473,10 +607,16 @@ The tests cover:
   * reconnects across a server restart on the same port;
   * mid-frame FIN and RST, garbage input, throwing handlers, and the
     exactly-once close race with 32 threads;
-  * shutdown that leaves no transport thread behind.
+  * shutdown that leaves no transport thread behind;
+* remote calls on real localhost sockets:
+  * 64 concurrent callers on one connection, with answers out of order;
+  * remote errors, what each outcome tells a breaker, and what is retried;
+  * deadlines enforced by each side alone, and passed on to nested calls;
+  * 1,000 cancels racing their responses, with no slot or id leaked;
+  * server restarts, and clients routing around a stopped or failing server.
 
-The transport tests wait on latches and polling helpers with timeouts,
-never on fixed sleeps. Some backpressure timing depends on the OS's
+The tests wait on latches and polling helpers with timeouts. Fixed sleeps
+appear only where a test shows that something does *not* happen. Some backpressure timing depends on the OS's
 kernel buffer sizes, so those tests only check lower bounds.
 
 ## CI
@@ -484,19 +624,34 @@ kernel buffer sizes, so those tests only check lower bounds.
 `.github/workflows/pr.yml` runs on every push and pull request to `main`:
 * compile and run the tests;
 * Checkstyle and SpotBugs;
-* a JaCoCo coverage report;
+* JaCoCo, with a minimum line coverage for each package. One total would let
+  a well-tested package hide an untested one;
+* the demo, start to finish;
 * packaging (`jar`/`sourcesJar`);
-* GitHub dependency review.
+* GitHub dependency review (pull requests only).
 
-Every change goes through an issue, a branch and a squash-merged pull
-request.
+`.github/workflows/repeat.yml` runs the concurrency-heavy suites five times
+every week, because one run per push can miss a race.
 
 ## Containers
 
-There's no Dockerfile, on purpose. This is a library with nothing to run
-on its own yet. The Milestone 6 demo runs with `./gradlew run`, and an
-image for a demo would add container and SBOM upkeep without anything real
-to deploy.
+There's no Dockerfile, on purpose. This is a library, and an image for its
+demo would add container and SBOM upkeep without anything real to deploy.
+
+## Limitations
+
+* **No graceful drain.** Closing a server fails the calls it's running. A
+  drain needs a GOAWAY frame, which the protocol doesn't have.
+* **No TLS, no authentication** (see Security).
+* **Endpoints are a fixed list.** There's no service discovery.
+* **Retries have no budget.** At most `maxAttempts` requests per call, with
+  jittered backoff, but in a wide outage every client still retries.
+* **Retries run on the retry scheduler's thread,** including the interceptors
+  added after `RetryInterceptor`, so those mustn't block.
+* **Metrics are do-it-yourself.** Interceptors see every call, and
+  `client.endpoints()` shows connections, outstanding calls and breaker
+  states. Write-queue depth isn't exposed.
+* **Not published** to a Maven repository. Build it from source.
 
 ## License
 

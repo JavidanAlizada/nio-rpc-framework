@@ -52,7 +52,7 @@ public final class RetryInterceptor implements ClientInterceptor, AutoCloseable 
                 .maxAttempts(config.maxAttempts())
                 .backoffStrategy(config.backoffStrategy())
                 .scheduler(config.scheduler())
-                .retryPredicate(failure -> !(failure instanceof DoNotRetry) && config.retryPredicate().test(failure))
+                .retryPredicate(failure -> !(failure instanceof DoNotRetry))
                 .build());
     }
 
@@ -71,7 +71,7 @@ public final class RetryInterceptor implements ClientInterceptor, AutoCloseable 
                 }
                 Throwable failure = unwrap(e);
                 failures.add(failure);
-                if (!retryable(failure, idempotent)) {
+                if (!retryable(failure, idempotent) || !allowedByConfig(failure)) {
                     return CompletableFuture.<Object>failedFuture(new DoNotRetry(failure));
                 }
                 if (call.deadline() != null) {
@@ -91,6 +91,18 @@ public final class RetryInterceptor implements ClientInterceptor, AutoCloseable 
         // Once the caller has its outcome (cancelled, or out of time) the executor must schedule no further attempt.
         result.whenComplete((value, e) -> retried.cancel(false));
         return result;
+    }
+
+    // Asked here, not by the executor: an exception thrown inside the executor would leave the call without an outcome.
+    private boolean allowedByConfig(Throwable failure) {
+        try {
+            return config.retryPredicate().test(failure);
+        } catch (RuntimeException e) {
+            if (e != failure) {
+                failure.addSuppressed(e);
+            }
+            return false;
+        }
     }
 
     private Cancellable expireDuringBackoff(Deadline deadline, CompletableFuture<Object> result,

@@ -6,6 +6,39 @@ per milestone, not per commit.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-03
+
+### Milestone 6 — Close-out
+
+- **Tests** for everything Milestones 3 to 5 added, on real localhost
+  sockets.
+- **Bugs the new tests and the review found, all fixed:**
+  - A CANCEL that reached the server before the call's thread had started
+    leaked one of the connection's call slots for good.
+  - A retried call hung forever if two attempts failed with the same
+    exception object.
+  - A retried call hung if the config's `retryPredicate` threw.
+  - A deadline passing in a nested call could reach the outer caller as an
+    application error, which the breaker counted as a success.
+  - With retries, a call could fail up to 10 ms before its deadline, and
+    before the breaker had heard of it.
+  - A caller could see a failure before the breaker recorded it, so one
+    more call went to an endpoint about to be ejected.
+  - Callbacks of retried calls could run on the retry timer's thread.
+  - Calls lost with one connection shared a single exception object.
+  - `RpcServer.close()` left clients connected if they had never called.
+- A deadline that passes during a backoff wait now carries the earlier
+  attempts' failures as suppressed exceptions.
+- `ConnectionHandler.onOpened` for accepted connections, and
+  `Endpoint.isConnected()`.
+- **Demo:** `./gradlew demo`.
+- **CI:** minimum line coverage per package, a demo run, and a weekly job
+  that repeats the concurrency-heavy suites.
+- README covers the whole framework, with its limitations.
+- Versions 0.4.0 to 0.6.0 are not tagged.
+
+## [0.5.0] — 2026-10-20
+
 ### Milestone 5 — Resilience and load balancing
 
 - **Several endpoints per client.** `RpcClient.builder(transport,
@@ -41,17 +74,18 @@ per milestone, not per commit.
   from JitPack, pinned to commit `c456a76d98`, as `api`, with JitPack
   limited to that group. That commit also fixes a Project 02 bug: an
   async retry kept scheduling attempts after its call was cancelled.
-- Known gap: a deadline that passes during a backoff wait reports
-  DEADLINE_EXCEEDED without the earlier attempts' failures attached.
+- Known gap (fixed in 0.6.0): a deadline that passes during a backoff wait
+  reports DEADLINE_EXCEEDED without the earlier attempts' failures attached.
 - Not in this release (deferred by decision, doc 05 §12): tests for the
   above and the README section. A throwaway smoke check covered both
   balancers, routing around a stopped server, breaker ejection of a slow
   server, the deadline during backoff, cancellation during backoff and
   the rate limit.
 
+## [0.4.0] — 2026-10-14
+
 ### Milestone 4 — Deadlines, cancellation, interceptors
 
-- Version is `0.4.0-SNAPSHOT`.
 - **Deadlines.** `RpcClient.Builder.defaultTimeout` and
   `client.stub(Type, Duration)` (none by default, as in 0.3.0). The time
   left travels in `Request.timeoutNanos`; the deadline itself never crosses

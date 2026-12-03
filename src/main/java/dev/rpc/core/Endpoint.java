@@ -26,6 +26,10 @@ public final class Endpoint {
         return connection.remoteAddress();
     }
 
+    public boolean isConnected() {
+        return connection.current() != null;
+    }
+
     /** Calls sent here that are still waiting for an answer. */
     public int outstandingCalls() {
         Connection physical = connection.current();

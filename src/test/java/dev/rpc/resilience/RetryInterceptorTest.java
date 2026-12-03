@@ -206,6 +206,19 @@ class RetryInterceptorTest extends RpcTestSupport {
     }
 
     @Test
+    void aThrowingPredicateStopsTheRetries() throws Exception {
+        var attempts = new AtomicInteger();
+        Throwable refused = new CallNotSentException("refused");
+        Jobs jobs = jobs(null, retries(Duration.ofMillis(1), e -> {
+            throw new IllegalStateException("bad predicate");
+        }), failing(attempts, refused));
+
+        assertSame(refused, failureOf(jobs.once("")));
+        assertEquals(1, attempts.get());
+        assertEquals("bad predicate", refused.getSuppressed()[0].getMessage());
+    }
+
+    @Test
     void callbacksNeverRunOnTheRetryTimer() throws Exception {
         var attempts = new AtomicInteger();
         Jobs jobs = jobs(null, retries(Duration.ofMillis(50)),

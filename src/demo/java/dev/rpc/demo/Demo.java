@@ -9,7 +9,6 @@ import dev.rpc.core.RpcException;
 import dev.rpc.core.RpcServer;
 import dev.rpc.resilience.RetryInterceptor;
 import dev.rpc.transport.NioTransport;
-import dev.rpc.transport.ReconnectingConnection;
 import dev.trafficcontrol.circuitbreaker.CircuitBreakerConfig;
 import dev.trafficcontrol.circuitbreaker.CircuitBreakers;
 import dev.trafficcontrol.retry.FullJitterBackoff;
@@ -164,7 +163,7 @@ public final class Demo {
         var waiting = new ArrayList<>(client.endpoints());
         long start = System.nanoTime();
         while (!waiting.isEmpty()) {
-            waiting.removeIf(e -> e.toString().contains(ReconnectingConnection.State.CONNECTED.name()));
+            waiting.removeIf(Endpoint::isConnected);
             if (System.nanoTime() - start > TimeUnit.SECONDS.toNanos(10)) {
                 throw new IllegalStateException("not connected: " + waiting);
             }
