@@ -44,6 +44,7 @@ final class Dispatcher implements ConnectionHandler {
     // Running calls per connection, by request id. A call leaves its map when its work really ends, so the map's
     // size bounds the threads a connection holds. Also the set of connections close() has to close.
     private final ConcurrentHashMap<Connection, Map<Integer, RunningCall>> running = new ConcurrentHashMap<>();
+    private volatile boolean closing;
 
     Dispatcher(Map<Integer, Entry> table, Serializer serializer, ExecutorService executor,
             ScheduledExecutorService timers, List<ServerInterceptor> interceptors, int maxConcurrent) {
@@ -53,6 +54,15 @@ final class Dispatcher implements ConnectionHandler {
         this.timers = timers;
         this.interceptors = interceptors;
         this.maxConcurrent = maxConcurrent;
+    }
+
+    @Override
+    public void onOpened(Connection connection) {
+        running.put(connection, new ConcurrentHashMap<>());
+        // Published before closing is read, and closeConnections() does the reverse, so one of them sees the other.
+        if (closing) {
+            connection.close();
+        }
     }
 
     @Override
@@ -77,6 +87,7 @@ final class Dispatcher implements ConnectionHandler {
     }
 
     void closeConnections() {
+        closing = true;
         running.keySet().forEach(Connection::close);
     }
 

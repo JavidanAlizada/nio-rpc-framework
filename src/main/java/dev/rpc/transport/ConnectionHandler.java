@@ -10,6 +10,10 @@ import dev.rpc.protocol.Frame;
  */
 public interface ConnectionHandler {
 
+    /** A server accepted connection. The connecting side gets its connection from connect() instead. */
+    default void onOpened(Connection connection) {
+    }
+
     void onFrame(Connection connection, Frame frame);
 
     /** The connection crossed a watermark: false above the high one, true again below the low one. */

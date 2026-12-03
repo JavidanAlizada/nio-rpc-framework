@@ -55,8 +55,8 @@ public final class RpcServer implements AutoCloseable {
     }
 
     /**
-     * Stops accepting, closes the connections that have sent calls, and stops the call threads, interrupting calls
-     * still running. Waits up to 10 seconds for them.
+     * Stops accepting, closes every connection, and stops the call threads, interrupting calls still running. Waits up
+     * to 10 seconds for them.
      */
     @Override
     public void close() {

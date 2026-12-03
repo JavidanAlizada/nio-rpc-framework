@@ -101,6 +101,7 @@ final class NioConnection implements Connection, IoHandler {
         try {
             key = loop.register(channel, SelectionKey.OP_READ, this);
             startIdleTimer();
+            handler.onOpened(this);
         } catch (IOException | RuntimeException e) {
             doClose(e);
         }

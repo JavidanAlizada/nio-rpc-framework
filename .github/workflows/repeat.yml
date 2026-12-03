@@ -1,0 +1,40 @@
+name: Repeat concurrency tests
+
+# One run per push can miss a race, so this repeats the suites that could have one.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  repeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Core, resilience and transport tests, 5 times
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "run $i"
+            ./gradlew test --rerun --tests 'dev.rpc.core.*' --tests 'dev.rpc.resilience.*' --tests 'dev.rpc.transport.*'
+          done
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: build/reports/tests

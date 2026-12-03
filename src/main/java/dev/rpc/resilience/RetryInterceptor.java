@@ -18,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Retries a call with Project 02's RetryExecutor, by the rules of at-least-once delivery:
@@ -59,45 +60,44 @@ public final class RetryInterceptor implements ClientInterceptor, AutoCloseable 
     public CompletableFuture<Object> intercept(ClientCall call, Object[] args, Next next) {
         boolean idempotent = call.method().isAnnotationPresent(Idempotent.class);
         var failures = new ConcurrentLinkedQueue<Throwable>();
-        CompletableFuture<Object> retried = executor.executeAsync(() -> next.proceed(call, args).handle((value, e) -> {
-            if (e == null) {
-                return CompletableFuture.completedFuture(value);
-            }
-            Throwable failure = unwrap(e);
-            failures.add(failure);
-            return CompletableFuture.<Object>failedFuture(
-                    retryable(failure, idempotent) ? failure : new DoNotRetry(failure));
-        }).thenCompose(f -> f));
-
-        CompletableFuture<Object> result = new CompletableFuture<>();
-        Cancellable timer = deadlineTimer(call.deadline(), retried);
+        var result = new CompletableFuture<Object>();
+        // An attempt in flight ends by its own deadline timer. This one only covers the waits in between.
+        var backoffTimer = new AtomicReference<Cancellable>(() -> { });
+        CompletableFuture<Object> retried = executor.executeAsync(() -> {
+            backoffTimer.get().cancel();
+            return next.proceed(call, args).handle((value, e) -> {
+                if (e == null) {
+                    return CompletableFuture.completedFuture(value);
+                }
+                Throwable failure = unwrap(e);
+                failures.add(failure);
+                if (!retryable(failure, idempotent)) {
+                    return CompletableFuture.<Object>failedFuture(new DoNotRetry(failure));
+                }
+                if (call.deadline() != null) {
+                    backoffTimer.set(expireDuringBackoff(call.deadline(), result, failures));
+                }
+                return CompletableFuture.<Object>failedFuture(failure);
+            }).thenCompose(f -> f);
+        });
         retried.whenCompleteAsync((value, e) -> {
-            if (timer != null) {
-                timer.cancel();
-            }
+            backoffTimer.get().cancel();
             if (e == null) {
                 result.complete(value);
             } else {
                 result.completeExceptionally(outcome(unwrap(e), failures));
             }
         }, COMPLETER);
-        // Cancelling the call completes retried, so the executor schedules no further attempt.
-        result.whenComplete((value, e) -> {
-            if (result.isCancelled()) {
-                retried.cancel(false);
-            }
-        });
+        // Once the caller has its outcome (cancelled, or out of time) the executor must schedule no further attempt.
+        result.whenComplete((value, e) -> retried.cancel(false));
         return result;
     }
 
-    // The deadline also covers backoff waits, which no attempt's own timer sees.
-    private Cancellable deadlineTimer(Deadline deadline, CompletableFuture<Object> retried) {
-        if (deadline == null) {
-            return null;
-        }
+    private Cancellable expireDuringBackoff(Deadline deadline, CompletableFuture<Object> result,
+            Iterable<Throwable> failures) {
+        var late = new RpcException(Status.DEADLINE_EXCEEDED, "deadline passed while waiting to retry");
         return config.scheduler().scheduleTimeout(Math.max(0, deadline.remainingNanos()),
-                () -> retried.completeExceptionally(new RpcException(Status.DEADLINE_EXCEEDED,
-                        "deadline passed while retrying")));
+                () -> COMPLETER.execute(() -> result.completeExceptionally(outcome(late, failures))));
     }
 
     static boolean retryable(Throwable failure, boolean idempotent) {

@@ -291,6 +291,15 @@ class RpcCallTest extends RpcTestSupport {
     }
 
     @Test
+    void closingTheServerDropsClientsThatNeverCalled() throws Exception {
+        RpcServer server = serve(Work.class, in -> in);
+        RpcClient client = connect(server);
+
+        server.close();
+        await("the drop", () -> client.endpoints().get(0).connection().current() == null);
+    }
+
+    @Test
     void closingEverythingLeavesNoThreads() throws Exception {
         Work work = connect(serve(Work.class, in -> in)).stub(Work.class);
         assertEquals("x", work.run("x"));

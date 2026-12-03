@@ -28,6 +28,15 @@ repositories {
     }
 }
 
+// Compiled against main but left out of the jar. Run it with ./gradlew demo.
+sourceSets {
+    create("demo") {
+        compileClasspath += sourceSets.main.get().output
+        runtimeClasspath += sourceSets.main.get().output
+    }
+}
+configurations["demoImplementation"].extendsFrom(configurations["api"], configurations["implementation"])
+
 dependencies {
     // Retry, circuit breaker, rate limiter and backoff (Project 02). api, not implementation: its types are part of
     // this library's API (RpcClient.Builder.breakers, the resilience interceptors).
@@ -53,6 +62,37 @@ tasks.jacocoTestReport {
         xml.required.set(true)
         html.required.set(true)
     }
+}
+
+// Per package, so a well-tested one can't hide an untested one. Each minimum sits a little under what the suite reaches.
+tasks.jacocoTestCoverageVerification {
+    dependsOn(tasks.test)
+    violationRules {
+        mapOf(
+            "dev.rpc.protocol" to "0.94",
+            "dev.rpc.serialization" to "0.94",
+            "dev.rpc.transport" to "0.82",
+            "dev.rpc.core" to "0.84",
+            "dev.rpc.resilience" to "0.95",
+        ).forEach { (name, lines) ->
+            rule {
+                element = "PACKAGE"
+                includes = listOf(name)
+                limit {
+                    counter = "LINE"
+                    minimum = lines.toBigDecimal()
+                }
+            }
+        }
+    }
+}
+
+tasks.register<JavaExec>("demo") {
+    group = "application"
+    description = "Runs the demo: three local servers, one of them slow."
+    classpath = sourceSets["demo"].runtimeClasspath
+    mainClass = "dev.rpc.demo.Demo"
+    javaLauncher = javaToolchains.launcherFor(java.toolchain)
 }
 
 checkstyle {
@@ -82,5 +122,5 @@ tasks.spotbugsTest {
 }
 
 tasks.named("check") {
-    dependsOn(tasks.jacocoTestReport)
+    dependsOn(tasks.jacocoTestReport, tasks.jacocoTestCoverageVerification)
 }

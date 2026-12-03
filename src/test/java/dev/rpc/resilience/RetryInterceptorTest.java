@@ -3,6 +3,7 @@ package dev.rpc.resilience;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.rpc.core.CallNotSentException;
@@ -15,6 +16,8 @@ import dev.rpc.core.RpcServer;
 import dev.rpc.core.RpcTestSupport;
 import dev.rpc.protocol.Status;
 import dev.rpc.transport.ConnectionClosedException;
+import dev.trafficcontrol.circuitbreaker.CircuitBreaker;
+import dev.trafficcontrol.circuitbreaker.CircuitBreakers;
 import dev.trafficcontrol.retry.FixedDelayBackoff;
 import dev.trafficcontrol.retry.RetryConfig;
 import java.time.Duration;
@@ -154,6 +157,27 @@ class RetryInterceptorTest extends RpcTestSupport {
         assertEquals(1, attempts.get());
         assertEquals(1, e.getSuppressed().length);
         assertSame(refused, e.getSuppressed()[0]);
+    }
+
+    @Test
+    void anAttemptInFlightEndsByItsOwnDeadline() throws Exception {
+        CircuitBreaker breaker = CircuitBreakers.countBased(100, 100, Duration.ofSeconds(30));
+        RpcServer server = serve(Work.class, in -> {
+            Thread.sleep(Duration.ofMinutes(1));
+            return in;
+        });
+        Duration timeout = Duration.ofMillis(95);
+        Work work = connect(b -> b.breakers(() -> breaker).intercept(retries(Duration.ofMillis(1))), server)
+                .stub(Work.class, timeout);
+
+        // Several times, because the retry timer's 10 ms ticks decide how early it would fire.
+        for (int i = 1; i <= 8; i++) {
+            long start = System.nanoTime();
+            RpcException e = assertThrows(RpcException.class, () -> work.run(""));
+            assertEquals(Status.DEADLINE_EXCEEDED, e.status());
+            assertTrue(System.nanoTime() - start >= timeout.toNanos(), "failed before the deadline");
+            assertEquals(i, breaker.metrics().failedCalls(), "the breaker hears of it before the caller");
+        }
     }
 
     @Test

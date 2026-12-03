@@ -29,16 +29,20 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Compile
-        run: ./gradlew compileJava compileTestJava
+        run: ./gradlew compileJava compileTestJava compileDemoJava
 
       - name: Tests
         run: ./gradlew test
 
       - name: Static analysis (Checkstyle + SpotBugs)
-        run: ./gradlew checkstyleMain checkstyleTest spotbugsMain spotbugsTest
+        run: ./gradlew checkstyleMain checkstyleTest checkstyleDemo spotbugsMain spotbugsTest spotbugsDemo
 
-      - name: Coverage report
-        run: ./gradlew jacocoTestReport
+      - name: Coverage report and minimums
+        run: ./gradlew jacocoTestReport jacocoTestCoverageVerification
+
+      - name: Demo runs
+        run: ./gradlew demo
+        timeout-minutes: 2
 
       - name: Package
         run: ./gradlew jar sourcesJar
