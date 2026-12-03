@@ -346,10 +346,10 @@ class NioTransportTest {
             });
 
             assertEquals(false, serverHandler.nextWritability(WAIT));
-            Connection serverSide = serverHandler.firstConnection.get();
-            assertTrue(!serverSide.isWritable());
-            // Reading is paused: once the read pass in flight is over, no more requests reach the handler.
+            // Reading is paused: once the read pass in flight is over, no more requests reach the handler. Until then
+            // the connection may turn writable again for a moment, while the kernel's empty buffers fill up.
             Thread.sleep(200);
+            assertTrue(!serverHandler.firstConnection.get().isWritable());
             int seen = serverHandler.frames.size();
             Thread.sleep(500);
             assertEquals(seen, serverHandler.frames.size(), "server kept reading from a peer that doesn't read");

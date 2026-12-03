@@ -246,9 +246,9 @@ public final class RpcClient implements AutoCloseable {
         CallTable table = tables.computeIfAbsent(physical, c -> new CallTable(c, maxInFlight, completer));
         long started = System.nanoTime();
         CompletableFuture<Response> response = table.call(method.id(), timeoutNanos, headers, payload);
-        if (permit != null) {
-            response.whenComplete((r, e) -> record(permit, System.nanoTime() - started, r, e));
-        }
+        // The result below hangs off this stage, so the breaker has recorded a call before its caller sees the outcome.
+        CompletableFuture<Response> recorded = permit == null ? response
+                : response.whenComplete((r, e) -> record(permit, System.nanoTime() - started, r, e));
         if (response.isCompletedExceptionally() && endpoint.connection().current() != physical) {
             // physical closed between current() and computeIfAbsent, so this table may have missed its sweep.
             tables.remove(physical, table);
@@ -258,7 +258,7 @@ public final class RpcClient implements AutoCloseable {
             expireAt(response, method, timeoutNanos);
         }
         // Runs on the completer thread that completes response, so decoding stays off the event loop.
-        CompletableFuture<Object> result = response.thenApply(r -> decode(method, r));
+        CompletableFuture<Object> result = recorded.thenApply(r -> decode(method, r));
         result.whenComplete((r, e) -> {
             if (result.isCancelled()) {
                 response.cancel(false); // frees the request id and sends the server a CANCEL

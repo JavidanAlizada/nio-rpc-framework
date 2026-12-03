@@ -16,6 +16,8 @@ import dev.trafficcontrol.retry.RetryExhaustedException;
 import dev.trafficcontrol.timeout.Cancellable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
 
 /**
  * Retries a call with Project 02's RetryExecutor, by the rules of at-least-once delivery:
@@ -31,10 +33,14 @@ import java.util.concurrent.CompletionException;
  * DEADLINE_EXCEEDED and no further attempt starts. Cancelling the call stops the retries too.
  *
  * The config's maxAttempts, backoff and scheduler are used as given, and its retryPredicate can narrow the rules
- * above but never widen them. If retries run out, the call fails with the last attempt's failure, with the earlier
- * ones attached as suppressed.
+ * above but never widen them. A call that fails in the end carries its earlier attempts' failures as suppressed.
+ *
+ * Retries run on the scheduler's thread, and so do the interceptors added after this one, so those mustn't block.
  */
 public final class RetryInterceptor implements ClientInterceptor, AutoCloseable {
+
+    // Off the scheduler's thread: a caller's slow callback must not hold up everyone else's retries.
+    private static final Executor COMPLETER = task -> Thread.ofVirtual().name("rpc-complete").start(task);
 
     private final RetryExecutor executor;
     private final RetryConfig config;
@@ -52,27 +58,29 @@ public final class RetryInterceptor implements ClientInterceptor, AutoCloseable 
     @Override
     public CompletableFuture<Object> intercept(ClientCall call, Object[] args, Next next) {
         boolean idempotent = call.method().isAnnotationPresent(Idempotent.class);
+        var failures = new ConcurrentLinkedQueue<Throwable>();
         CompletableFuture<Object> retried = executor.executeAsync(() -> next.proceed(call, args).handle((value, e) -> {
             if (e == null) {
                 return CompletableFuture.completedFuture(value);
             }
             Throwable failure = unwrap(e);
+            failures.add(failure);
             return CompletableFuture.<Object>failedFuture(
                     retryable(failure, idempotent) ? failure : new DoNotRetry(failure));
         }).thenCompose(f -> f));
 
         CompletableFuture<Object> result = new CompletableFuture<>();
         Cancellable timer = deadlineTimer(call.deadline(), retried);
-        retried.whenComplete((value, e) -> {
+        retried.whenCompleteAsync((value, e) -> {
             if (timer != null) {
                 timer.cancel();
             }
             if (e == null) {
                 result.complete(value);
             } else {
-                result.completeExceptionally(outcome(unwrap(e)));
+                result.completeExceptionally(outcome(unwrap(e), failures));
             }
-        });
+        }, COMPLETER);
         // Cancelling the call completes retried, so the executor schedules no further attempt.
         result.whenComplete((value, e) -> {
             if (result.isCancelled()) {
@@ -111,22 +119,15 @@ public final class RetryInterceptor implements ClientInterceptor, AutoCloseable 
     }
 
     // What the caller sees: the real failure, not the retry machinery's wrappers.
-    private static Throwable outcome(Throwable failure) {
-        if (failure instanceof DoNotRetry stop) {
-            Throwable cause = stop.getCause();
-            for (Throwable earlier : stop.getSuppressed()) {
-                cause.addSuppressed(earlier);
+    private static Throwable outcome(Throwable failure, Iterable<Throwable> attempts) {
+        boolean wrapper = failure instanceof DoNotRetry || failure instanceof RetryExhaustedException;
+        Throwable real = wrapper ? failure.getCause() : failure;
+        for (Throwable earlier : attempts) {
+            if (earlier != real) { // addSuppressed throws on itself, and attempts may share one exception
+                real.addSuppressed(earlier);
             }
-            return cause;
         }
-        if (failure instanceof RetryExhaustedException exhausted && exhausted.getCause() != null) {
-            Throwable last = exhausted.getCause();
-            for (Throwable earlier : exhausted.getSuppressed()) {
-                last.addSuppressed(earlier);
-            }
-            return last;
-        }
-        return failure;
+        return real;
     }
 
     private static Throwable unwrap(Throwable e) {
