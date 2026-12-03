@@ -108,7 +108,8 @@ final class Dispatcher implements ConnectionHandler {
         // Ids only repeat after 2^32 calls, so a put never replaces a call that's still running.
         calls.put(call.requestId(), call);
         try {
-            call.started(executor.submit(() -> invoke(connection, calls, call, entry, request)));
+            // Not submit(): a FutureTask cancelled before it starts never runs, and the call would keep its slot.
+            executor.execute(() -> invoke(connection, calls, call, entry, request));
             if (deadline != null) {
                 call.deadlineTimer(timers.schedule(() -> expire(connection, call, entry.method()),
                         request.timeoutNanos(), TimeUnit.NANOSECONDS));
@@ -134,6 +135,10 @@ final class Dispatcher implements ConnectionHandler {
             Request request) {
         int id = request.requestId();
         MethodDescriptor method = entry.method();
+        if (!call.start()) {
+            release(calls, call);
+            return;
+        }
         Object[] args;
         try {
             args = serializer.deserialize(method.parameterTypes(), request.payload());
@@ -147,7 +152,7 @@ final class Dispatcher implements ConnectionHandler {
         try {
             result = proceed(0, entry, info, args);
         } catch (Throwable t) {
-            finish(connection, calls, call, thrown(id, method, t));
+            finish(connection, calls, call, thrown(call, method, t));
             rethrowIfFatal(t);
             return;
         } finally {
@@ -167,7 +172,7 @@ final class Dispatcher implements ConnectionHandler {
                 } else {
                     Throwable t = error instanceof CompletionException && error.getCause() != null
                             ? error.getCause() : error;
-                    finish(connection, calls, call, thrown(id, method, t));
+                    finish(connection, calls, call, thrown(call, method, t));
                 }
             });
         }
@@ -197,9 +202,12 @@ final class Dispatcher implements ConnectionHandler {
         }
     }
 
-    private static Response thrown(int id, MethodDescriptor method, Throwable t) {
+    private static Response thrown(RunningCall call, MethodDescriptor method, Throwable t) {
+        int id = call.requestId();
         if (t instanceof Exception) {
-            return failure(id, Status.APPLICATION_ERROR, t);
+            // Usually a nested call that ran out of the same deadline, just ahead of this call's own timer.
+            boolean late = call.deadline() != null && call.deadline().isExpired();
+            return failure(id, late ? Status.DEADLINE_EXCEEDED : Status.APPLICATION_ERROR, t);
         }
         LOG.log(Level.WARNING, method + " threw " + t, t);
         return failure(id, Status.INTERNAL, t);
@@ -211,11 +219,15 @@ final class Dispatcher implements ConnectionHandler {
 
     private static void finish(Connection connection, Map<Integer, RunningCall> calls, RunningCall call,
             Response response) {
-        calls.remove(call.requestId(), call);
-        call.finished();
+        release(calls, call);
         if (call.claimReply()) {
             reply(connection, response);
         }
+    }
+
+    private static void release(Map<Integer, RunningCall> calls, RunningCall call) {
+        calls.remove(call.requestId(), call);
+        call.finished();
     }
 
     private static void reply(Connection connection, Response response) {

@@ -122,11 +122,12 @@ final class CallTable {
             }
             closed = true;
         }
-        var cause = new ConnectionClosedException("connection to " + connection.remoteAddress() + " closed");
         for (Integer id : pending.keySet()) {
             CompletableFuture<Response> future = pending.remove(id);
             if (future != null) {
-                completer.execute(() -> future.completeExceptionally(cause));
+                // One exception per call: callers may attach suppressed ones to theirs.
+                completer.execute(() -> future.completeExceptionally(new ConnectionClosedException(
+                        "connection to " + connection.remoteAddress() + " closed")));
             }
         }
     }

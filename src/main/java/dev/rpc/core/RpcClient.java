@@ -261,7 +261,7 @@ public final class RpcClient implements AutoCloseable {
         CompletableFuture<Object> result = response.thenApply(r -> decode(method, r));
         result.whenComplete((r, e) -> {
             if (result.isCancelled()) {
-                response.cancel(false); // frees the request id; the server isn't told until M4
+                response.cancel(false); // frees the request id and sends the server a CANCEL
             }
         });
         return result;

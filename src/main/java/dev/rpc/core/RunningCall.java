@@ -1,7 +1,6 @@
 package dev.rpc.core;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -9,15 +8,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * A call the server is working on. It ends in exactly one reply, or none if it was cancelled: whoever claims the
  * reply first (the result, a CANCEL, the deadline, the connection closing) decides.
  *
- * cancel() and the virtual thread publishing an async method's future each write their own volatile field before
- * reading the other's, so at least one of them sees both and the future gets cancelled.
+ * cancel() and the call's virtual thread (announcing itself, or publishing an async method's future) each write their
+ * own volatile field before reading the other's, so at least one of them sees both and the work gets cancelled.
  */
 final class RunningCall {
 
     private final int requestId;
     private final Deadline deadline;
     private final AtomicBoolean replied = new AtomicBoolean();
-    private volatile Future<?> task;
+    private volatile Thread thread;
     private volatile CompletableFuture<?> async;
     private volatile boolean cancelled;
     private volatile ScheduledFuture<?> timer;
@@ -54,11 +53,10 @@ final class RunningCall {
         }
     }
 
-    void started(Future<?> task) {
-        this.task = task;
-        if (cancelled) {
-            task.cancel(true);
-        }
+    /** Called first on the call's own thread. False if the call was cancelled already and shouldn't run. */
+    boolean start() {
+        thread = Thread.currentThread();
+        return !cancelled;
     }
 
     /** Called on the call's thread when the method returned a future instead of a value. */
@@ -77,9 +75,9 @@ final class RunningCall {
     /** Interrupts the call's thread and cancels its future. Cooperative: a method that ignores both runs on. */
     void cancel() {
         cancelled = true;
-        Future<?> t = task;
+        Thread t = thread;
         if (t != null) {
-            t.cancel(true);
+            t.interrupt();
         }
         CompletableFuture<?> a = async;
         if (a != null) {
